@@ -17,6 +17,12 @@ from sklearn.metrics import (accuracy_score, confusion_matrix, f1_score,
 from sklearn.model_selection import GroupShuffleSplit
 from sklearn.preprocessing import MaxAbsScaler
 
+try:
+    import lightgbm as lgb
+    HAS_LGBM = True
+except ImportError:
+    HAS_LGBM = False
+
 warnings.filterwarnings("ignore", category=SyntaxWarning)
 
 SEED = 42
@@ -137,9 +143,7 @@ def score(name, y_true, y_pred, y_prob):
 
 
 def pick_threshold(y_val, prob_val, beta=2):
-    """Choose the probability cutoff that maximizes F-beta on the validation set.
-    Change beta=2 to beta=1 if you want to optimize balanced F1/accuracy instead of recall.
-    """
+    """Choose the probability cutoff that maximizes F-beta on the validation set."""
     grid = np.arange(0.10, 0.91, 0.05)
     return max(grid, key=lambda t: fbeta_score(y_val, (prob_val >= t).astype(int),
                                                beta=beta, zero_division=0))
@@ -177,7 +181,7 @@ def train_and_evaluate(train, val, test, n_trees, max_features):
     rows.append(score("Baseline (majority)", y_te, dummy.predict(X_te),
                       dummy.predict_proba(X_te)[:, 1]))
 
-    # 2. Scaled Logistic Regression (MaxAbsScaler prevents raw counts from dominating TF-IDF).
+    # 2. Scaled Logistic Regression.
     print("Training logistic regression...")
     scaler = MaxAbsScaler()
     X_tr_scaled = scaler.fit_transform(X_tr)
@@ -189,7 +193,7 @@ def train_and_evaluate(train, val, test, n_trees, max_features):
     rows.append(score("Logistic Regression", y_te, lr.predict(X_te_scaled),
                       probs["Logistic Regression"]))
 
-    # 3. Upgraded Random Forest (min_samples_leaf=2 smooths rare-token noise).
+    # 3. Upgraded Random Forest.
     print(f"Training Random Forest ({n_trees} trees)...")
     rf = RandomForestClassifier(n_estimators=n_trees, min_samples_leaf=2,
                                 class_weight="balanced", n_jobs=-1,
@@ -198,7 +202,7 @@ def train_and_evaluate(train, val, test, n_trees, max_features):
     rows.append(score("Random Forest (0.50)", y_te, rf.predict(X_te),
                       probs["Random Forest"]))
 
-    # 4. Same Random Forest, with threshold tuned on validation.
+    # 4. Random Forest with threshold tuned on validation.
     p_val = rf.predict_proba(X_va)[:, 1]
     thr = pick_threshold(y_va, p_val, beta=2)
 
@@ -212,6 +216,33 @@ def train_and_evaluate(train, val, test, n_trees, max_features):
     tuned_name = f"Random Forest (tuned {thr:.2f})"
     rows.append(score(tuned_name, y_te, tuned_pred, probs["Random Forest"]))
     print(f"Threshold used: {thr:.2f}")
+
+    # 5. LightGBM (skipped gracefully if not installed).
+    if HAS_LGBM:
+        print("Training LightGBM...")
+        lgbm = lgb.LGBMClassifier(
+            n_estimators=500,
+            learning_rate=0.05,
+            num_leaves=31,
+            colsample_bytree=0.8,
+            subsample=0.8,
+            subsample_freq=1,
+            class_weight="balanced",
+            n_jobs=-1,
+            random_state=SEED,
+            verbose=-1,
+        )
+        lgbm.fit(
+            X_tr, y_tr,
+            eval_X=X_va,
+            eval_y=y_va,
+            callbacks=[lgb.early_stopping(30, verbose=False)],
+        )
+        probs["LightGBM"] = lgbm.predict_proba(X_te)[:, 1]
+        rows.append(score("LightGBM", y_te, lgbm.predict(X_te),
+                          probs["LightGBM"]))
+    else:
+        print("LightGBM not installed; skipping. (Run `pip install lightgbm` to enable.)")
 
     return pd.DataFrame(rows), y_te, probs, tuned_pred, thr
 
@@ -307,5 +338,4 @@ def main():
 
 
 if __name__ == "__main__":
-    os.makedirs("data/processed", exist_ok=True)
     main()
