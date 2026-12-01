@@ -1,9 +1,12 @@
 import argparse
+import ast
 import os
+import warnings
 
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+from scipy.sparse import csr_matrix, hstack
 from sklearn.dummy import DummyClassifier
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.feature_extraction.text import TfidfVectorizer
@@ -12,7 +15,9 @@ from sklearn.metrics import (accuracy_score, confusion_matrix, f1_score,
                              fbeta_score, precision_recall_curve,
                              precision_score, recall_score, roc_auc_score)
 from sklearn.model_selection import GroupShuffleSplit
+from sklearn.preprocessing import MaxAbsScaler
 
+warnings.filterwarnings("ignore", category=SyntaxWarning)
 
 SEED = 42
 MAX_CHARS = 20_000      # cap very long code samples so TF-IDF stays fast
@@ -41,13 +46,10 @@ def get_data(task):
     if task == "vuln":
         train = read_processed("vuln_train.csv")
         test = read_processed("vuln_test.csv")
-        # The vulnerability data has no validation file, so carve one out of
-        # train. Splitting by repo keeps related functions on the same side.
         gss = GroupShuffleSplit(n_splits=1, test_size=0.15, random_state=SEED)
         tr_idx, va_idx = next(gss.split(train, groups=train["repo"]))
         train, val = train.iloc[tr_idx], train.iloc[va_idx]
     else:
-        # The bug data was already split by repository in data_prep.py.
         train = read_processed("bugs_train.csv")
         val = read_processed("bugs_val.csv")
         test = read_processed("bugs_test.csv")
@@ -56,6 +58,69 @@ def get_data(task):
     for d in (train, val, test):
         d["code"] = d["code"].astype(str).str.slice(0, MAX_CHARS)
     return train, val, test
+
+
+# ----------------------------------------------------------------------
+# Feature Engineering (Structural + AST)
+# ----------------------------------------------------------------------
+def extract_structural_features(code_series):
+    """Extract line-normalized regex metrics and Python AST node counts."""
+    code = code_series.astype(str)
+    char_len = code.str.len().values.astype(np.float32)
+    lines = (code.str.count("\n").values + 1).astype(np.float32)
+
+    if_cnt = code.str.count(r"\bif\b").values
+    eq_cnt = code.str.count("==").values
+    neq_cnt = code.str.count("!=").values
+    none_eq = code.str.count(r"==\s*None|!=\s*None").values
+    is_none = code.str.count(r"\bis\s+(?:not\s+)?None\b").values
+    idx_cnt = code.str.count(r"\[").values
+    try_cnt = code.str.count(r"\btry\b").values
+    bare_except = code.str.count(r"except\s*:").values
+    range_len = code.str.count(r"range\s*\(\s*len\s*\(").values
+    indent = code.str.count("    ").values
+
+    regex_feats = np.column_stack([
+        char_len,
+        lines,
+        char_len / lines,
+        if_cnt,
+        if_cnt / lines,
+        eq_cnt,
+        neq_cnt,
+        none_eq,
+        is_none,
+        idx_cnt,
+        idx_cnt / lines,
+        try_cnt,
+        bare_except,
+        range_len,
+        indent / lines,
+    ]).astype(np.float32)
+
+    ast_rows = []
+    for i, src in enumerate(code):
+        try:
+            tree = ast.parse(src)
+            nodes = list(ast.walk(tree))
+            n_nodes = max(len(nodes), 1)
+            ast_rows.append([
+                0.0,  # Valid syntax
+                len(nodes),
+                len(nodes) / lines[i],
+                sum(isinstance(n, ast.Compare) for n in nodes),
+                sum(isinstance(n, ast.Subscript) for n in nodes),
+                sum(isinstance(n, ast.Call) for n in nodes),
+                sum(isinstance(n, ast.Return) for n in nodes),
+                sum(isinstance(n, (ast.For, ast.While)) for n in nodes),
+                sum(isinstance(n, ast.Try) for n in nodes),
+                sum(isinstance(n, ast.Assign) for n in nodes) / n_nodes,
+            ])
+        except SyntaxError:
+            ast_rows.append([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+
+    ast_feats = np.array(ast_rows, dtype=np.float32)
+    return csr_matrix(np.hstack([regex_feats, ast_feats]))
 
 
 # ----------------------------------------------------------------------
@@ -71,26 +136,38 @@ def score(name, y_true, y_pred, y_prob):
             "roc_auc": roc_auc_score(y_true, y_prob)}
 
 
-def pick_threshold(y_val, prob_val):
-    """Choose the probability cutoff that maximizes F2 on the validation set.
-
-    F2 weights recall twice as much as precision, matching our goal of
-    missing as few bugs/vulnerabilities as possible.
+def pick_threshold(y_val, prob_val, beta=2):
+    """Choose the probability cutoff that maximizes F-beta on the validation set.
+    Change beta=2 to beta=1 if you want to optimize balanced F1/accuracy instead of recall.
     """
     grid = np.arange(0.10, 0.91, 0.05)
     return max(grid, key=lambda t: fbeta_score(y_val, (prob_val >= t).astype(int),
-                                               beta=2, zero_division=0))
+                                               beta=beta, zero_division=0))
 
 
 def train_and_evaluate(train, val, test, n_trees, max_features):
-    # Turn code text into numbers: TF-IDF over code tokens (words and symbols,
-    # one- and two-token sequences). Fit on TRAIN only, then apply to val/test.
-    tfidf = TfidfVectorizer(token_pattern=r"[A-Za-z_][A-Za-z0-9_]*|\S",
-                            lowercase=False, ngram_range=(1, 2),
-                            max_features=max_features, min_df=3, sublinear_tf=True)
-    X_tr = tfidf.fit_transform(train["code"])
-    X_va = tfidf.transform(val["code"])
-    X_te = tfidf.transform(test["code"])
+    print("Extracting structural and AST features...")
+    X_tr_struct = extract_structural_features(train["code"])
+    X_va_struct = extract_structural_features(val["code"])
+    X_te_struct = extract_structural_features(test["code"])
+
+    # Operator-preserving TF-IDF with 1-3 n-grams
+    print("Extracting TF-IDF n-gram features...")
+    tfidf = TfidfVectorizer(
+        token_pattern=r"[A-Za-z_][A-Za-z0-9_]*|==|!=|<=|>=|\+=|-=|\*=|//=|\S",
+        lowercase=False,
+        ngram_range=(1, 3),
+        max_features=max_features,
+        min_df=3,
+        sublinear_tf=True,
+    )
+    X_tr_tok = tfidf.fit_transform(train["code"])
+    X_va_tok = tfidf.transform(val["code"])
+    X_te_tok = tfidf.transform(test["code"])
+
+    X_tr = hstack([X_tr_struct, X_tr_tok]).tocsr()
+    X_va = hstack([X_va_struct, X_va_tok]).tocsr()
+    X_te = hstack([X_te_struct, X_te_tok]).tocsr()
     y_tr, y_va, y_te = train["label"], val["label"], test["label"]
 
     rows, probs = [], {}
@@ -100,28 +177,31 @@ def train_and_evaluate(train, val, test, n_trees, max_features):
     rows.append(score("Baseline (majority)", y_te, dummy.predict(X_te),
                       dummy.predict_proba(X_te)[:, 1]))
 
-    # 2. Logistic regression: a simple linear model to compare against.
+    # 2. Scaled Logistic Regression (MaxAbsScaler prevents raw counts from dominating TF-IDF).
     print("Training logistic regression...")
-    lr = LogisticRegression(max_iter=1000, class_weight="balanced").fit(X_tr, y_tr)
-    probs["Logistic Regression"] = lr.predict_proba(X_te)[:, 1]
-    rows.append(score("Logistic Regression", y_te, lr.predict(X_te),
+    scaler = MaxAbsScaler()
+    X_tr_scaled = scaler.fit_transform(X_tr)
+    X_te_scaled = scaler.transform(X_te)
+
+    lr = LogisticRegression(C=1.5, max_iter=1000, class_weight="balanced",
+                            random_state=SEED).fit(X_tr_scaled, y_tr)
+    probs["Logistic Regression"] = lr.predict_proba(X_te_scaled)[:, 1]
+    rows.append(score("Logistic Regression", y_te, lr.predict(X_te_scaled),
                       probs["Logistic Regression"]))
 
-    # 3. Random Forest. class_weight="balanced" makes mistakes on the rarer
-    #    class cost more, which helps recall when classes are uneven.
+    # 3. Upgraded Random Forest (min_samples_leaf=2 smooths rare-token noise).
     print(f"Training Random Forest ({n_trees} trees)...")
-    rf = RandomForestClassifier(n_estimators=n_trees, class_weight="balanced",
-                                n_jobs=-1, random_state=SEED).fit(X_tr, y_tr)
+    rf = RandomForestClassifier(n_estimators=n_trees, min_samples_leaf=2,
+                                class_weight="balanced", n_jobs=-1,
+                                random_state=SEED).fit(X_tr, y_tr)
     probs["Random Forest"] = rf.predict_proba(X_te)[:, 1]
     rows.append(score("Random Forest (0.50)", y_te, rf.predict(X_te),
                       probs["Random Forest"]))
 
-    # 4. Same Random Forest, but with a threshold tuned for recall on validation.
+    # 4. Same Random Forest, with threshold tuned on validation.
     p_val = rf.predict_proba(X_va)[:, 1]
-    thr = pick_threshold(y_va, p_val)
+    thr = pick_threshold(y_va, p_val, beta=2)
 
-    # Guard: if the chosen threshold flags almost everything, the model has no
-    # real signal and "tuning" just means "predict positive for all". Fall back to 0.50.
     flagged = (p_val >= thr).mean()
     if flagged > 0.95:
         print(f"WARNING: threshold {thr:.2f} flags {flagged:.0%} of validation "
@@ -203,7 +283,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--task", choices=["vuln", "bugs"], required=True)
-    parser.add_argument("--trees", type=int, default=100)
+    parser.add_argument("--trees", type=int, default=300)
     parser.add_argument("--max-features", type=int, default=20_000)
     parser.add_argument("--show", action="store_true")
     args = parser.parse_args()
@@ -227,4 +307,5 @@ def main():
 
 
 if __name__ == "__main__":
+    os.makedirs("data/processed", exist_ok=True)
     main()
