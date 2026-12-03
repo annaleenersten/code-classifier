@@ -1,5 +1,6 @@
 import argparse
 import ast
+import inspect
 import os
 import warnings
 
@@ -232,11 +233,16 @@ def train_and_evaluate(train, val, test, n_trees, max_features):
             random_state=SEED,
             verbose=-1,
         )
+        # LightGBM 4.7 added eval_X/eval_y and deprecated eval_set; older
+        # versions only accept eval_set. Use whichever this install supports.
+        if "eval_X" in inspect.signature(lgbm.fit).parameters:
+            eval_args = {"eval_X": X_va, "eval_y": y_va}
+        else:
+            eval_args = {"eval_set": [(X_va, y_va)]}
         lgbm.fit(
             X_tr, y_tr,
-            eval_X=X_va,
-            eval_y=y_va,
             callbacks=[lgb.early_stopping(30, verbose=False)],
+            **eval_args,
         )
         probs["LightGBM"] = lgbm.predict_proba(X_te)[:, 1]
         rows.append(score("LightGBM", y_te, lgbm.predict(X_te),
