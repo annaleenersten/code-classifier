@@ -8,15 +8,17 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 from scipy.sparse import csr_matrix, hstack
+from sklearn.datasets import fetch_openml
 from sklearn.dummy import DummyClassifier
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import (accuracy_score, confusion_matrix, f1_score,
                              fbeta_score, precision_recall_curve,
                              precision_score, recall_score, roc_auc_score)
-from sklearn.model_selection import GroupShuffleSplit
-from sklearn.preprocessing import MaxAbsScaler
+from sklearn.model_selection import GroupShuffleSplit, train_test_split
+from sklearn.preprocessing import MaxAbsScaler, StandardScaler
 
 try:
     import lightgbm as lgb
@@ -48,27 +50,38 @@ def read_processed(name):
     return pd.read_csv(path)
 
 
-def get_data(task):
-    """Return (train, validation, test) DataFrames with 'code' and 'label' columns."""
+def get_data(task, nasa_dataset="pc1"):
+    """Return (train, validation, test) DataFrames."""
     if task == "vuln":
         train = read_processed("vuln_train.csv")
         test = read_processed("vuln_test.csv")
         gss = GroupShuffleSplit(n_splits=1, test_size=0.15, random_state=SEED)
         tr_idx, va_idx = next(gss.split(train, groups=train["repo"]))
         train, val = train.iloc[tr_idx], train.iloc[va_idx]
-    else:
-        train = read_processed("bugs_train.csv")
-        val = read_processed("bugs_val.csv")
-        test = read_processed("bugs_test.csv")
 
-    train, val, test = (d.reset_index(drop=True).copy() for d in (train, val, test))
-    for d in (train, val, test):
-        d["code"] = d["code"].astype(str).str.slice(0, MAX_CHARS)
-    return train, val, test
+        train, val, test = (d.reset_index(drop=True).copy() for d in (train, val, test))
+        for d in (train, val, test):
+            d["code"] = d["code"].astype(str).str.slice(0, MAX_CHARS)
+        return train, val, test
+
+    # Tabular NASA PROMISE dataset for software defect (bug) prediction
+    print(f"Loading NASA PROMISE ({nasa_dataset}) from OpenML...")
+    data = fetch_openml(name=nasa_dataset, version=1, as_frame=True, parser="liac-arff")
+    df = data.data.apply(pd.to_numeric, errors="coerce")
+    df["label"] = (data.target.astype(str).str.lower() == "true").astype(int)
+
+    # Stratified 70 / 15 / 15 split
+    train_val, test = train_test_split(
+        df, test_size=0.15, random_state=SEED, stratify=df["label"]
+    )
+    train, val = train_test_split(
+        train_val, test_size=0.15 / 0.85, random_state=SEED, stratify=train_val["label"]
+    )
+    return (d.reset_index(drop=True).copy() for d in (train, val, test))
 
 
 # ----------------------------------------------------------------------
-# Feature Engineering (Structural + AST)
+# Feature Engineering (Structural + AST for raw code)
 # ----------------------------------------------------------------------
 def extract_structural_features(code_series):
     """Extract line-normalized regex metrics and Python AST node counts."""
@@ -150,29 +163,40 @@ def pick_threshold(y_val, prob_val, beta=2):
                                                beta=beta, zero_division=0))
 
 
-def train_and_evaluate(train, val, test, n_trees, max_features):
-    print("Extracting structural and AST features...")
-    X_tr_struct = extract_structural_features(train["code"])
-    X_va_struct = extract_structural_features(val["code"])
-    X_te_struct = extract_structural_features(test["code"])
+def train_and_evaluate(task, train, val, test, n_trees, max_features):
+    if task == "vuln":
+        print("Extracting structural and AST features...")
+        X_tr_struct = extract_structural_features(train["code"])
+        X_va_struct = extract_structural_features(val["code"])
+        X_te_struct = extract_structural_features(test["code"])
 
-    # Operator-preserving TF-IDF with 1-3 n-grams
-    print("Extracting TF-IDF n-gram features...")
-    tfidf = TfidfVectorizer(
-        token_pattern=r"[A-Za-z_][A-Za-z0-9_]*|==|!=|<=|>=|\+=|-=|\*=|//=|\S",
-        lowercase=False,
-        ngram_range=(1, 3),
-        max_features=max_features,
-        min_df=3,
-        sublinear_tf=True,
-    )
-    X_tr_tok = tfidf.fit_transform(train["code"])
-    X_va_tok = tfidf.transform(val["code"])
-    X_te_tok = tfidf.transform(test["code"])
+        # Operator-preserving TF-IDF with 1-3 n-grams
+        print("Extracting TF-IDF n-gram features...")
+        tfidf = TfidfVectorizer(
+            token_pattern=r"[A-Za-z_][A-Za-z0-9_]*|==|!=|<=|>=|\+=|-=|\*=|//=|\S",
+            lowercase=False,
+            ngram_range=(1, 3),
+            max_features=max_features,
+            min_df=3,
+            sublinear_tf=True,
+        )
+        X_tr_tok = tfidf.fit_transform(train["code"])
+        X_va_tok = tfidf.transform(val["code"])
+        X_te_tok = tfidf.transform(test["code"])
 
-    X_tr = hstack([X_tr_struct, X_tr_tok]).tocsr()
-    X_va = hstack([X_va_struct, X_va_tok]).tocsr()
-    X_te = hstack([X_te_struct, X_te_tok]).tocsr()
+        X_tr = hstack([X_tr_struct, X_tr_tok]).tocsr()
+        X_va = hstack([X_va_struct, X_va_tok]).tocsr()
+        X_te = hstack([X_te_struct, X_te_tok]).tocsr()
+        scaler = MaxAbsScaler()
+    else:
+        print("Preparing tabular NASA PROMISE features...")
+        feature_cols = [c for c in train.columns if c != "label"]
+        imputer = SimpleImputer(strategy="median")
+        X_tr = pd.DataFrame(imputer.fit_transform(train[feature_cols]), columns=feature_cols)
+        X_va = pd.DataFrame(imputer.transform(val[feature_cols]), columns=feature_cols)
+        X_te = pd.DataFrame(imputer.transform(test[feature_cols]), columns=feature_cols)
+        scaler = StandardScaler()
+
     y_tr, y_va, y_te = train["label"], val["label"], test["label"]
 
     rows, probs = [], {}
@@ -184,7 +208,6 @@ def train_and_evaluate(train, val, test, n_trees, max_features):
 
     # 2. Scaled Logistic Regression.
     print("Training logistic regression...")
-    scaler = MaxAbsScaler()
     X_tr_scaled = scaler.fit_transform(X_tr)
     X_te_scaled = scaler.transform(X_te)
 
@@ -320,6 +343,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--task", choices=["vuln", "bugs"], required=True)
+    parser.add_argument("--nasa-dataset", default="pc1",
+                        help="OpenML NASA PROMISE dataset for --task bugs (e.g. jm1, pc1, kc1)")
     parser.add_argument("--trees", type=int, default=300)
     parser.add_argument("--max-features", type=int, default=20_000)
     parser.add_argument("--show", action="store_true")
@@ -327,9 +352,9 @@ def main():
 
     os.makedirs(RESULTS_DIR, exist_ok=True)
 
-    train, val, test = get_data(args.task)
+    train, val, test = get_data(args.task, nasa_dataset=args.nasa_dataset)
     metrics, y_te, probs, tuned_pred, thr = train_and_evaluate(
-        train, val, test, args.trees, args.max_features)
+        args.task, train, val, test, args.trees, args.max_features)
 
     # Print and save the full metrics table.
     print("\nTest-set results:")
