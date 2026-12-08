@@ -58,26 +58,15 @@ def get_data(task, nasa_dataset="pc1"):
         gss = GroupShuffleSplit(n_splits=1, test_size=0.15, random_state=SEED)
         tr_idx, va_idx = next(gss.split(train, groups=train["repo"]))
         train, val = train.iloc[tr_idx], train.iloc[va_idx]
+    else:
+        train = read_processed("bugs_train.csv")
+        val = read_processed("bugs_val.csv")
+        test = read_processed("bugs_test.csv")
 
-        train, val, test = (d.reset_index(drop=True).copy() for d in (train, val, test))
-        for d in (train, val, test):
-            d["code"] = d["code"].astype(str).str.slice(0, MAX_CHARS)
-        return train, val, test
-
-    # Tabular NASA PROMISE dataset for software defect (bug) prediction
-    print(f"Loading NASA PROMISE ({nasa_dataset}) from OpenML...")
-    data = fetch_openml(name=nasa_dataset, version=1, as_frame=True, parser="liac-arff")
-    df = data.data.apply(pd.to_numeric, errors="coerce")
-    df["label"] = (data.target.astype(str).str.lower() == "true").astype(int)
-
-    # Stratified 70 / 15 / 15 split
-    train_val, test = train_test_split(
-        df, test_size=0.15, random_state=SEED, stratify=df["label"]
-    )
-    train, val = train_test_split(
-        train_val, test_size=0.15 / 0.85, random_state=SEED, stratify=train_val["label"]
-    )
-    return (d.reset_index(drop=True).copy() for d in (train, val, test))
+    train, val, test = (d.reset_index(drop=True).copy() for d in (train, val, test))
+    for d in (train, val, test):
+        d["code"] = d["code"].astype(str).str.slice(0, MAX_CHARS)
+    return train, val, test
 
 
 # ----------------------------------------------------------------------
@@ -189,12 +178,10 @@ def train_and_evaluate(task, train, val, test, n_trees, max_features):
         X_te = hstack([X_te_struct, X_te_tok]).tocsr()
         scaler = MaxAbsScaler()
     else:
-        print("Preparing tabular NASA PROMISE features...")
-        feature_cols = [c for c in train.columns if c != "label"]
-        imputer = SimpleImputer(strategy="median")
-        X_tr = pd.DataFrame(imputer.fit_transform(train[feature_cols]), columns=feature_cols)
-        X_va = pd.DataFrame(imputer.transform(val[feature_cols]), columns=feature_cols)
-        X_te = pd.DataFrame(imputer.transform(test[feature_cols]), columns=feature_cols)
+        print("Loading CodeBERT embeddings...")
+        X_tr = np.load(os.path.join(PROCESSED_DIR, "bugs_train_emb.npy"))
+        X_va = np.load(os.path.join(PROCESSED_DIR, "bugs_val_emb.npy"))
+        X_te = np.load(os.path.join(PROCESSED_DIR, "bugs_test_emb.npy"))
         scaler = StandardScaler()
 
     y_tr, y_va, y_te = train["label"], val["label"], test["label"]
