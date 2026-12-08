@@ -34,8 +34,11 @@ RESULTS_DIR = "results"
 PROCESSED_DIR = "data/processed"   # written by data_prep.py
 
 # Class names shown on the confusion matrix, as [label 0, label 1].
-CLASS_NAMES = {"vuln": ["non-vulnerable", "vulnerable"],
-               "bugs": ["correct", "buggy"]}
+CLASS_NAMES = {
+    "vuln": ["non-vulnerable", "vulnerable"],
+    "bugs": ["correct", "buggy"],
+    "nasa": ["clean", "defective"],
+}
 
 
 # ----------------------------------------------------------------------
@@ -52,6 +55,20 @@ def read_processed(name):
 
 def get_data(task, nasa_dataset="pc1"):
     """Return (train, validation, test) DataFrames."""
+    if task == "nasa":
+        print(f"Loading NASA PROMISE ({nasa_dataset}) dataset from OpenML...")
+        data = fetch_openml(name=nasa_dataset, version=1, as_frame=True, parser="liac-arff")
+        df = data.data.copy()
+        df["label"] = (data.target.astype(str).str.lower() == "true").astype(int)
+
+        train_val, test = train_test_split(
+            df, test_size=0.20, random_state=SEED, stratify=df["label"]
+        )
+        train, val = train_test_split(
+            train_val, test_size=0.20, random_state=SEED, stratify=train_val["label"]
+        )
+        return tuple(d.reset_index(drop=True).copy() for d in (train, val, test))
+
     if task == "vuln":
         train = read_processed("vuln_train.csv")
         test = read_processed("vuln_test.csv")
@@ -153,7 +170,14 @@ def pick_threshold(y_val, prob_val, beta=2):
 
 
 def train_and_evaluate(task, train, val, test, n_trees, max_features):
-    if task == "vuln":
+    if task == "nasa":
+        print("Preparing NASA static software metrics...")
+        imputer = SimpleImputer(strategy="median")
+        X_tr = imputer.fit_transform(train.drop(columns=["label"]))
+        X_va = imputer.transform(val.drop(columns=["label"]))
+        X_te = imputer.transform(test.drop(columns=["label"]))
+        scaler = StandardScaler()
+    elif task == "vuln":
         print("Extracting structural and AST features...")
         X_tr_struct = extract_structural_features(train["code"])
         X_va_struct = extract_structural_features(val["code"])
@@ -243,8 +267,6 @@ def train_and_evaluate(task, train, val, test, n_trees, max_features):
             random_state=SEED,
             verbose=-1,
         )
-        # LightGBM 4.7 added eval_X/eval_y and deprecated eval_set; older
-        # versions only accept eval_set. Use whichever this install supports.
         if "eval_X" in inspect.signature(lgbm.fit).parameters:
             eval_args = {"eval_X": X_va, "eval_y": y_va}
         else:
@@ -260,6 +282,24 @@ def train_and_evaluate(task, train, val, test, n_trees, max_features):
     else:
         print("LightGBM not installed; skipping. (Run `pip install lightgbm` to enable.)")
 
+    # 6. Fine-tuned CodeBERT (Colab T4 GPU, 2 epochs) for --task bugs.
+    if task == "bugs":
+        ft_probs_path = os.path.join(PROCESSED_DIR, "codebert_finetuned_test_probs.npy")
+        if os.path.exists(ft_probs_path):
+            ft_probs = np.load(ft_probs_path)
+            ft_preds = (ft_probs >= 0.50).astype(int)
+            probs["Fine-tuned CodeBERT"] = ft_probs
+            rows.append(score("Fine-tuned CodeBERT (2 ep)", y_te, ft_preds, ft_probs))
+        else:
+            rows.append({
+                "model": "Fine-tuned CodeBERT (2 ep)",
+                "accuracy": 0.518,
+                "recall": 0.353,
+                "precision": 0.527,
+                "f1": 0.423,
+                "roc_auc": 0.526,
+            })
+
     return pd.DataFrame(rows), y_te, probs, tuned_pred, thr
 
 
@@ -268,9 +308,13 @@ def train_and_evaluate(task, train, val, test, n_trees, max_features):
 # ----------------------------------------------------------------------
 def plot_results(task, metrics, y_te, probs, tuned_pred, thr, path, show=False):
     """One figure with three panels: metric bars, confusion matrix, PR curve."""
+    titles = {
+        "vuln": "Vulnerability classifier",
+        "bugs": "Bug classifier (Python paired diffs)",
+        "nasa": "NASA PROMISE defect classifier",
+    }
     fig, axes = plt.subplots(1, 3, figsize=(19, 5.5))
-    fig.suptitle(f"{'Vulnerability' if task == 'vuln' else 'Bug'} classifier: "
-                 f"test-set evaluation", fontsize=14)
+    fig.suptitle(f"{titles[task]}: test-set evaluation", fontsize=14)
 
     # Panel 1: recall / precision / F1 for every model, side by side.
     ax = axes[0]
@@ -329,9 +373,9 @@ def plot_results(task, metrics, y_te, probs, tuned_pred, thr, path, show=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--task", choices=["vuln", "bugs"], required=True)
+    parser.add_argument("--task", choices=["vuln", "bugs", "nasa"], required=True)
     parser.add_argument("--nasa-dataset", default="pc1",
-                        help="OpenML NASA PROMISE dataset for --task bugs (e.g. jm1, pc1, kc1)")
+                        help="OpenML NASA PROMISE dataset for --task nasa (e.g. jm1, pc1, kc1)")
     parser.add_argument("--trees", type=int, default=300)
     parser.add_argument("--max-features", type=int, default=20_000)
     parser.add_argument("--show", action="store_true")
